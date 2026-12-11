@@ -1,17 +1,12 @@
-// Jenkinsfile template for Unity 2017.4.40f1 (no Build Profiles).
-// Builds the scenes enabled in File > Build Settings for each TARGET with
-// Assets/Editor/CommandLineBuild.cs. See "Configuring a Legacy Unity Build Pipeline.docx".
+// Jenkinsfile for Unity 2017.4.40f1 (no Build Profiles).
+// This project is an editor tool that exports scenes, so it has no player to build.
+// The pipeline runs a compile-only check instead: it opens the project in Unity once,
+// which compiles every script, and fails if Unity exits with an error or the log
+// has a C# compile error ("error CS").
 //
 // Unity 2017.4 notes:
-// - Standalone players (Linux64, Win64) build with Mono only. IL2CPP is not available
-//   for standalone targets in this version; the editor script switches to Mono if needed.
-// - BuildPipeline.BuildPlayer returns a string here, not a BuildReport. The editor
-//   script handles this; harmless errors logged under -nographics do not fail the build.
-// - Agent image modules (UNITY_INSTALLS): 2017.4.40f1:6e14067f8a9a:windows,webgl
-def buildDir(String target, String buildType) {
-  def projectPrefix = (env.PROJECT_DIR == '.') ? '' : "${env.PROJECT_DIR}/"
-  return "${projectPrefix}Builds/${target}/${buildType}"
-}
+// - Agent image (UNITY_INSTALLS): needs only the 2017.4.40f1 editor, changeset 6e14067f8a9a.
+//   A compile-only check builds no player, so it needs no player modules.
 
 pipeline {
   agent none
@@ -21,9 +16,8 @@ pipeline {
     PROJECT_DIR = '.'
   }
   options {
-    // Declarative otherwise checks out on every stage that allocates an agent,
-    // which would sync the project twice in each build cell. Checkout is done
-    // explicitly in the Checkout stage instead.
+    // Declarative otherwise checks out on every stage that allocates an agent.
+    // Checkout is done explicitly in the Checkout stage instead.
     skipDefaultCheckout()
 
     // Keep archived artifacts only for the most recent build (Jenkins also always
@@ -32,98 +26,85 @@ pipeline {
     buildDiscarder(logRotator(numToKeepStr: '25', artifactNumToKeepStr: '1'))
   }
   stages {
-    stage("Build and test") {
-      failFast true
-      matrix {
-        axes {
-          axis {
-            // Unity -buildTarget names. Remove the platforms this project doesn't ship.
-            name 'TARGET'
-            values 'Linux64', 'Win64', 'WebGL'
-          }
-          axis {
-            // Add 'Development' to also build development players
-            name 'BUILD_TYPE'
-            values 'Release'
-          }
-          axis {
-            name 'OS'
-            values 'linux'
+    stage("Compile check") {
+      options {
+        // Stage-level options are applied BEFORE the stage's agent is
+        // allocated, so the build queues for the lock on the controller
+        // without holding an executor.
+        lock('unity-license')
+      }
+      agent {
+        label 'linux'
+      }
+      stages {
+        stage("Checkout") {
+          steps {
+            checkout scm
           }
         }
-        // No agent at the matrix level: a matrix cell doesn't claim an
-        // executor until the stage below has acquired the license lock.
-        stages {
-          stage("Licensed build") {
-            options {
-              // Stage-level options are applied BEFORE the stage's agent is
-              // allocated, so cells queue for the lock on the controller
-              // without holding an executor.
-              lock('unity-license')
-            }
-            agent {
-              label "${OS}"
-            }
-            stages {
-              stage("Checkout") {
-                steps {
-                  checkout scm
-                }
-              }
-              stage("Build") {
-                steps {
-                  // Start from an empty output folder so files from earlier
-                  // builds can't end up archived.
-                  sh "rm -f 'build-${TARGET}_${BUILD_TYPE}.log'"
-                  sh "rm -rf '${buildDir(TARGET, BUILD_TYPE)}'"
+        stage("Build") {
+          steps {
+            // Fail a build that hangs (for example Unity waiting on a dialog or the license
+            // server) after 60 minutes, so it gives back the license lock and the agent.
+            // The timeout is here rather than in this stage's options so the time spent
+            // waiting for the lock doesn't count.
+            timeout(time: 60, unit: 'MINUTES') {
+              // Start without an old log so it can't end up archived.
+              sh "rm -f 'compile-check.log'"
 
-                  withCredentials([
-                    string(
-                      credentialsId: 'unity_license_serial',
-                      variable: 'UNITY_LICENSE_SERIAL'
-                    ),
-                    usernamePassword(
-                      credentialsId: 'unity_license_user',
-                      usernameVariable: 'UNITY_USER',
-                      passwordVariable: 'UNITY_PASSWORD'
-                    )
-                  ]) {
-                    // Output Unity logs to standard output (/dev/stdout) and pipe to file via tee.
-                    // Runs under bash with pipefail so the step fails when Unity fails,
-                    // instead of reporting tee's (always successful) exit code.
-                    // -projectPath must be absolute: Unity 2017 rejects "-projectPath .".
-                    sh '''#!/bin/bash
-                      set -eo pipefail
-                      DEV_FLAG=""
-                      if [ "$BUILD_TYPE" = "Development" ]; then DEV_FLAG="-devBuild"; fi
-                      xvfb-run --auto-servernum --server-args='-screen 0 1024x768x24' dbus-launch \
-                      ~/Unity/Hub/Editor/2017.4.40f1/Editor/Unity \
-                      -username "$UNITY_USER" \
-                      -password "$UNITY_PASSWORD" \
-                      -serial "$UNITY_LICENSE_SERIAL" \
-                      -batchmode \
-                      -nographics \
-                      -quit \
-                      -projectPath "$PWD/$PROJECT_DIR" \
-                      $DEV_FLAG \
-                      -buildTarget "$TARGET" \
-                      -buildType "$BUILD_TYPE" \
-                      -executeMethod CommandLineBuild.Build \
-                      -logFile /dev/stdout | tee "build-${TARGET}_${BUILD_TYPE}.log"
-                    '''
+              withCredentials([
+                string(
+                  credentialsId: 'unity_license_serial',
+                  variable: 'UNITY_LICENSE_SERIAL'
+                ),
+                usernamePassword(
+                  credentialsId: 'unity_license_user',
+                  usernameVariable: 'UNITY_USER',
+                  passwordVariable: 'UNITY_PASSWORD'
+                )
+              ]) {
+                // Output Unity logs to standard output (/dev/stdout), remove the sign-in and
+                // write the result to the log file via tee.
+                // Runs under bash with pipefail so the step fails when Unity fails,
+                // instead of reporting tee's (always successful) exit code.
+                // -projectPath must be absolute: Unity 2017 rejects "-projectPath .".
+                sh '''#!/bin/bash
+                set -eo pipefail
+                # Unity prints its command line, sign-in included, in its log. Jenkins hides the
+                # credentials in the console but not in the archived log file, so replace them
+                # with **** before the log reaches the file.
+                redact_sign_in() {
+                  awk 'function hide(line, secret,  out, i) {
+                    if (secret == "") return line
+                    out = ""
+                    while ((i = index(line, secret)) > 0) { out = out substr(line, 1, i - 1) "****"; line = substr(line, i + length(secret)) }
+                    return out line
                   }
+                  { print hide(hide(hide($0, ENVIRON["UNITY_PASSWORD"]), ENVIRON["UNITY_LICENSE_SERIAL"]), ENVIRON["UNITY_USER"]); fflush() }'
                 }
-                post {
-                  always {
-                    archiveArtifacts artifacts: "build-${TARGET}_${BUILD_TYPE}.log", allowEmptyArchive: true, fingerprint: true
-                  }
-                }
+                xvfb-run --auto-servernum --server-args='-screen 0 1024x768x24' dbus-launch \
+                ~/Unity/Hub/Editor/2017.4.40f1/Editor/Unity \
+                -username "$UNITY_USER" \
+                -password "$UNITY_PASSWORD" \
+                -serial "$UNITY_LICENSE_SERIAL" \
+                -batchmode \
+                -nographics \
+                -quit \
+                -projectPath "$PWD/$PROJECT_DIR" \
+                -logFile /dev/stdout | redact_sign_in | tee compile-check.log
+
+                # Unity can exit with 0 even when scripts fail to compile, so check the log too.
+                if grep -q "error CS" compile-check.log; then
+                  echo "Compile check failed: the log has C# compile errors (error CS)."
+                  exit 1
+                fi
+                '''
               }
-              stage("Archive") {
-                steps {
-                  archiveArtifacts artifacts: "${buildDir(TARGET, BUILD_TYPE)}/**/*", allowEmptyArchive: false, fingerprint: true
-                }
-              }
+            }
+          }
+          post {
+            always {
+              archiveArtifacts artifacts: 'compile-check.log', allowEmptyArchive: true, fingerprint: true
             }
           }
         }
